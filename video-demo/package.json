@@ -1,0 +1,31 @@
+{
+  "name": "dependify-demo-video",
+  "version": "1.0.0",
+  "description": "Professional demo video for Dependify Evangelism CRM",
+  "scripts": {
+    "dev": "remotion studio src/index.ts",
+    "render": "remotion render DependifyDemo out/dependify-demo.mp4",
+    "render:preview": "remotion render DependifyDemo out/preview.mp4 --frames=0-300",
+    "generate:images": "node --env-file=.env --experimental-strip-types src/scripts/generate-images.ts",
+    "generate:voiceover": "node --env-file=.env --experimental-strip-types src/scripts/generate-voiceover.ts",
+    "generate:screenshots": "node --env-file=.env --experimental-strip-types src/scripts/generate-screenshots.ts",
+    "generate:all": "npm run generate:images && npm run generate:screenshots && npm run generate:voiceover"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.0",
+    "@remotion/media": "^4.0.0",
+    "@remotion/transitions": "^4.0.0",
+    "@remotion/tailwind": "^4.0.0",
+    "mediabunny": "^1.0.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "^4.0.0",
+    "uuid": "^11.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18",
+    "@types/react-dom": "^18",
+    "@types/uuid": "^10",
+    "typescript": "^5"
+  }
+}

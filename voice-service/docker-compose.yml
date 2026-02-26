@@ -1,0 +1,158 @@
+# Voice AI Backend Infrastructure
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_DB: ${DB_NAME:-dependify}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Asterisk PBX Server
+  asterisk:
+    build:
+      context: ./asterisk
+      dockerfile: Dockerfile
+    container_name: dependify-asterisk
+    ports:
+      - "5060:5060/udp"
+      - "5060:5060/tcp"
+      - "10000-20000:10000-20000/udp"
+      - "8088:8088"
+      - "5038:5038"
+    volumes:
+      - ./asterisk/config:/etc/asterisk
+      - ./asterisk/sounds:/var/lib/asterisk/sounds
+      - asterisk_logs:/var/log/asterisk
+    environment:
+      - ASTERISK_SIP_DOMAIN=${SIP_DOMAIN:-ke.sip.africastalking.com}
+      - AFRICAS_TALKING_API_KEY=${AFRICAS_TALKING_API_KEY}
+      - AFRICAS_TALKING_USERNAME=${AFRICAS_TALKING_USERNAME}
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  # Deepgram Speech-to-Text Service
+  deepgram-stt:
+    build:
+      context: ./deepgram
+      dockerfile: Dockerfile
+    container_name: dependify-stt
+    ports:
+      - "8002:8002"
+    environment:
+      - DEEPGRAM_API_KEY=${DEEPGRAM_API_KEY}
+      - DEEPGRAM_LANGUAGE=en-NG
+      - REDIS_URL=redis://redis:6379
+    volumes:
+      - deepgram_cache:/app/cache
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  # TTS Service (Nigerian Accent)
+  tts-service:
+    build:
+      context: ./tts
+      dockerfile: Dockerfile
+    container_name: dependify-tts
+    ports:
+      - "8003:8003"
+    volumes:
+      - ./tts/models:/app/models
+      - ./tts/reference_audio:/app/reference_audio
+      - tts_cache:/app/cache
+    environment:
+      - TTS_MODEL=tts_models/multilingual/multi-dataset/xtts_v2
+      - REFERENCE_AUDIO=/app/reference_audio/nigerian_female.wav
+      - REDIS_URL=redis://redis:6379
+    depends_on:
+      - redis
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  # Voice Orchestrator Service
+  voice-orchestrator:
+    build:
+      context: ./orchestrator
+      dockerfile: Dockerfile
+    container_name: dependify-orchestrator
+    ports:
+      - "8004:8004"
+    environment:
+      - DATABASE_URL=postgresql://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/${DB_NAME:-dependify}
+      - REDIS_URL=redis://redis:6379
+      - DEEPGRAM_URL=http://deepgram-stt:8002
+      - TTS_URL=http://tts-service:8003
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - ASTERISK_HOST=asterisk
+      - ASTERISK_PORT=5038
+      - ASTERISK_USER=admin
+      - ASTERISK_SECRET=${ASTERISK_SECRET:-amp111}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      deepgram-stt:
+        condition: service_started
+      tts-service:
+        condition: service_started
+    restart: unless-stopped
+
+  # Main AI Service
+  ai-service:
+    build:
+      context: ../ai-service
+      dockerfile: Dockerfile
+    container_name: dependify-ai
+    ports:
+      - "8001:8001"
+    environment:
+      - DATABASE_URL=postgresql://${DB_USER:-postgres}:${DB_PASSWORD:-postgres}@postgres:5432/${DB_NAME:-dependify}
+      - REDIS_URL=redis://redis:6379
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  asterisk_logs:
+  deepgram_cache:
+  tts_cache:

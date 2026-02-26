@@ -1,0 +1,8 @@
+"""
+Requirements for Deepgram STT Service
+"""
+websockets>=12.0
+aiohttp>=3.9.0
+numpy>=1.24.0
+loguru>=0.7.0
+python-dotenv>=1.0.0

@@ -1,0 +1,1794 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// TENANT & AUTHENTICATION
+// ============================================
+
+model Client {
+  id             String   @id @default(cuid())
+  name           String
+  slug           String   @unique
+  logo           String?
+  config         String?  // JSON config for tenant settings (includes health weights, zapier subs, etc.)
+
+  // ── Plan & billing ───────────────────────────────────────────────────────────
+  plan           String   @default("free") // free | starter | professional | enterprise
+
+  // ── White-label branding ─────────────────────────────────────────────────────
+  brandName      String?  // Override display name (falls back to `name`)
+  brandColor     String?  // Hex primary colour  e.g. "#7C3AED"
+  brandLogo      String?  // URL to branded logo (overrides `logo`)
+  customDomain   String?  // e.g. "crm.myChurch.org"
+
+  // ── Multi-site / denomination support ────────────────────────────────────────
+  parentClientId String?  // If set → this is a branch/campus; points to the parent denomination
+
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  // Relations
+  parent         Client?  @relation("DenominationTree", fields: [parentClientId], references: [id])
+  branches       Client[] @relation("DenominationTree")
+
+  users           User[]
+  converts        Convert[]
+  sources         ConvertSource[]
+  tags            ConvertTag[]
+  taskTypes       TaskType[]
+  services        Service[]
+  classes         FoundationClass[]
+  fellowships     Fellowship[]
+  milestones      Milestone[]
+  roles           Role[]
+  alertRules      AlertRule[]
+  templates       MessageTemplate[]
+  sequences       Sequence[]
+  pushTokens      PushToken[]
+  departments     Department[]
+  massEvents      MassEvent[]
+  prayerRequests  PrayerRequest[]
+  testimonies     Testimony[]
+
+  @@index([slug])
+  @@index([parentClientId])
+  @@index([plan])
+}
+
+// ============================================
+// RBAC - Role-Based Access Control
+// ============================================
+
+model Role {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String   @unique // super_admin, admin, pastor, zone_leader, department_head, follow_up_worker, mentor, class_teacher, fellowship_leader, member, viewer
+  displayName String
+  description String?
+  isSystem    Boolean  @default(false) // System roles cannot be deleted
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  client      Client   @relation(fields: [clientId], references: [id])
+  userRoles   UserRole[]
+  rolePermissions RolePermission[]
+  
+  @@index([clientId])
+  @@index([name])
+}
+
+model Permission {
+  id          String   @id @default(cuid())
+  name        String   @unique // e.g., "converts.create", "converts.read", "converts.update", "converts.delete"
+  displayName String
+  category    String   // converts, users, tasks, alerts, settings, reports, etc.
+  description String?
+  createdAt   DateTime @default(now())
+  
+  rolePermissions RolePermission[]
+  
+  @@index([category])
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  
+  @@id([roleId, permissionId])
+}
+
+model UserRole {
+  id       String   @id @default(cuid())
+  userId   String
+  roleId   String
+  clientId String
+  createdAt DateTime @default(now())
+  
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role     Role     @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  
+  @@unique([userId, roleId])
+  @@index([userId])
+  @@index([roleId])
+}
+
+model User {
+  id           String   @id @default(cuid())
+  clientId     String
+  email        String   @unique
+  password     String
+  name         String
+  role         String   @default("worker") // Legacy role field - kept for compatibility
+  avatar       String?
+  phone        String?
+  isActive     Boolean  @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  
+  client       Client   @relation(fields: [clientId], references: [id])
+  userRoles    UserRole[]
+  tasks        Task[]
+  interactions Interaction[]
+  alerts       Alert[]
+  notifications Notification[]
+  assignedConverts Convert[] @relation("AssignedWorker")
+  mentoredConverts Convert[] @relation("AssignedMentor")
+  auditLogs    AuditLog[]
+  pushTokens   PushToken[]
+  taskHandoversFrom TaskHandover[] @relation("HandoverFrom")
+  taskHandoversTo   TaskHandover[] @relation("HandoverTo")
+  points            Point[]
+  userBadges        UserBadge[]
+  streaks           Streak[]
+
+  @@index([clientId])
+  @@index([email])
+}
+
+// ============================================
+// AUDIT LOGGING
+// ============================================
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  clientId   String
+  userId     String?
+  action     String   // create, update, delete, login, logout, etc.
+  entityType String   // Convert, User, Task, etc.
+  entityId   String?
+  changes    String?  // JSON with before/after data
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+  
+  user       User?    @relation(fields: [userId], references: [id])
+  
+  @@index([clientId])
+  @@index([userId])
+  @@index([entityType])
+  @@index([entityId])
+  @@index([createdAt])
+}
+
+// ============================================
+// CONVERT MANAGEMENT
+// ============================================
+
+enum ConvertStage {
+  new
+  in_follow_up
+  in_classes
+  in_department
+  in_fellowship
+  established
+  inactive
+  transferred
+}
+
+enum DecisionType {
+  salvation
+  rededication
+  first_timer
+  transfer
+}
+
+model Convert {
+  id               String        @id @default(cuid())
+  clientId         String
+  firstName        String
+  lastName         String
+  email            String?
+  phone            String?
+  whatsapp         String?       // WhatsApp number
+  gender           String?       // male, female, other
+  dateOfBirth      String?
+  address          String?
+  city             String?
+  state            String?
+  country          String?
+  
+  sourceId         String?
+  batchId          String?       // Bulk entry batch
+  stage            ConvertStage  @default(new)
+  decisionType     DecisionType  @default(first_timer)
+  
+  healthScore      Int           @default(50)
+  churnRisk        Float         @default(0)
+  
+  assignedWorkerId String?
+  assignedMentorId String?
+  familyId         String?
+  
+  personalityType  String?       // relational, analytical, action-oriented, reflective
+  optimalContactTime String?     // JSON with best times
+  
+  // Sequence exception flags
+  excludedFromSequence Boolean @default(false) // Removed from automated sequence
+  exclusionReason   String?     // Reason for manual handling (e.g., "Non-English speaker")
+  
+  notes            String?
+  customFields     String?       // JSON for tenant-specific fields
+  
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+  
+  client           Client        @relation(fields: [clientId], references: [id])
+  source           ConvertSource? @relation(fields: [sourceId], references: [id])
+  batch            ConvertBatch? @relation(fields: [batchId], references: [id])
+  assignedWorker   User?          @relation("AssignedWorker", fields: [assignedWorkerId], references: [id])
+  assignedMentor   User?          @relation("AssignedMentor", fields: [assignedMentorId], references: [id])
+  family           ConvertFamily? @relation(fields: [familyId], references: [id])
+  healthScores     HealthScore[]
+  healthScoreHistory HealthScoreHistory[]
+  alerts           Alert[]
+  tasks            Task[]
+  interactions     Interaction[]
+  attendances      Attendance[]
+  classEnrollments ClassEnrollment[]
+  fellowshipMembers FellowshipMember[]
+  convertMilestones ConvertMilestone[]
+  convertTags      ConvertTagAssignment[]
+  stageHistory     ConvertStageHistory[]
+  sequenceEnrollments SequenceEnrollment[]
+  duplicateMatches  DuplicateMatch[] @relation("DuplicateConvert")
+  duplicateMatchesOf DuplicateMatch[] @relation("DuplicateOfConvert")
+  sequenceRecommendations SequenceRecommendation[]
+  interventions    Intervention[]
+  voiceNotes       VoiceNote[]
+  activities       ActivityStream[]
+  donations        Donation[]
+  calendarEvents   CalendarEvent[]
+  playbookExecutions PlaybookExecution[]
+  lifeEvents         LifeEvent[]
+  departmentMembers  DepartmentMember[]
+  eventRsvps         EventRsvp[]
+  prayerRequests     PrayerRequest[]
+  testimonies        Testimony[]
+
+  // PII encryption marker — when true the phone/email/whatsapp/address fields
+  // are stored as AES-256-GCM ciphertext (enc:<iv>:<ciphertext>:<tag>).
+  piiEncrypted Boolean @default(false)
+
+  @@index([clientId])
+  @@index([stage])
+  @@index([healthScore])
+  @@index([phone])
+  @@index([email])
+  @@index([batchId])
+  @@index([excludedFromSequence])
+  // Composite indexes for common dashboard queries
+  @@index([clientId, stage])
+  @@index([clientId, healthScore])
+  @@index([clientId, createdAt])
+  @@index([assignedWorkerId])
+  @@index([assignedMentorId])
+  @@index([familyId])
+}
+
+model ConvertStageHistory {
+  id          String       @id @default(cuid())
+  convertId   String
+  fromStage   ConvertStage?
+  toStage     ConvertStage
+  reason      String?
+  changedBy   String?
+  changedAt   DateTime     @default(now())
+  
+  convert     Convert      @relation(fields: [convertId], references: [id], onDelete: Cascade)
+  
+  @@index([convertId])
+  @@index([changedAt])
+}
+
+model ConvertFamily {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String   // Family name
+  address     String?
+  phone       String?
+  notes       String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  members     Convert[]
+  
+  @@index([clientId])
+}
+
+model ConvertSource {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String
+  description String?
+  color       String   @default("#3B82F6")
+  icon        String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  client      Client   @relation(fields: [clientId], references: [id])
+  converts    Convert[]
+  
+  @@index([clientId])
+}
+
+model ConvertTag {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String
+  color       String   @default("#10B981")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  client      Client   @relation(fields: [clientId], references: [id])
+  converts    ConvertTagAssignment[]
+  
+  @@index([clientId])
+}
+
+model ConvertTagAssignment {
+  convertId String
+  tagId     String
+  createdAt DateTime @default(now())
+  
+  convert   Convert     @relation(fields: [convertId], references: [id], onDelete: Cascade)
+  tag       ConvertTag  @relation(fields: [tagId], references: [id], onDelete: Cascade)
+  
+  @@id([convertId, tagId])
+}
+
+model DuplicateMatch {
+  id              String   @id @default(cuid())
+  convertId       String
+  potentialMatchId String
+  matchScore      Float    // 0-1 similarity score
+  matchReason     String   // JSON with matching fields
+  status          String   @default("pending") // pending, confirmed, dismissed
+  resolvedBy      String?
+  resolvedAt      DateTime?
+  createdAt       DateTime @default(now())
+  
+  convert         Convert  @relation("DuplicateConvert", fields: [convertId], references: [id])
+  potentialMatch  Convert  @relation("DuplicateOfConvert", fields: [potentialMatchId], references: [id])
+  
+  @@index([convertId])
+  @@index([potentialMatchId])
+  @@index([status])
+}
+
+// ============================================
+// HEALTH SCORING
+// ============================================
+
+model HealthScore {
+  id            String   @id @default(cuid())
+  convertId     String
+  score         Int
+  factors       String   // JSON with factor breakdown
+  computedAt    DateTime @default(now())
+  
+  convert       Convert  @relation(fields: [convertId], references: [id], onDelete: Cascade)
+  
+  @@index([convertId])
+}
+
+model HealthScoreHistory {
+  id            String   @id @default(cuid())
+  convertId     String
+  score         Int
+  factors       String   // JSON with factor breakdown
+  computedAt    DateTime @default(now())
+  
+  convert       Convert  @relation(fields: [convertId], references: [id], onDelete: Cascade)
+  
+  @@index([convertId])
+  @@index([computedAt])
+}
+
+// ============================================
+// ALERTS & NOTIFICATIONS
+// ============================================
+
+enum AlertSeverity {
+  low
+  medium
+  high
+  critical
+}
+
+enum AlertStatus {
+  active
+  acknowledged
+  resolved
+  escalated
+}
+
+model AlertRule {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String
+  description String?
+  condition   String   // JSON with condition definition
+  action      String   // JSON with action definition
+  severity    AlertSeverity @default(medium)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  client      Client   @relation(fields: [clientId], references: [id])
+  
+  @@index([clientId])
+  @@index([isActive])
+}
+
+model Alert {
+  id            String        @id @default(cuid())
+  clientId      String
+  convertId     String
+  userId        String?       // assigned to
+  alertRuleId   String?
+  type          String
+  severity      AlertSeverity @default(medium)
+  status        AlertStatus   @default(active)
+  title            String
+  message          String
+  acknowledgedAt   DateTime?
+  resolvedAt       DateTime?
+  resolutionNote   String?   // Free-text note explaining how the alert was resolved
+  resolutionOutcome String?  // e.g. "contacted", "visited", "escalated", "no_action"
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  convert       Convert       @relation(fields: [convertId], references: [id])
+  user          User?         @relation(fields: [userId], references: [id])
+  
+  @@index([clientId])
+  @@index([convertId])
+  @@index([status])
+  @@index([severity])
+}
+
+model Notification {
+  id          String   @id @default(cuid())
+  clientId    String
+  userId      String
+  type        String   // alert, task, message, system
+  title       String
+  message     String
+  data        String?  // JSON with additional data
+  readAt      DateTime?
+  createdAt   DateTime @default(now())
+  
+  user        User     @relation(fields: [userId], references: [id])
+  
+  @@index([clientId])
+  @@index([userId])
+  @@index([readAt])
+  @@index([createdAt])
+}
+
+// ============================================
+// TASKS
+// ============================================
+
+enum TaskStatus {
+  pending
+  in_progress
+  completed
+  cancelled
+}
+
+enum TaskPriority {
+  low
+  medium
+  high
+  urgent
+}
+
+model TaskType {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String
+  description String?
+  color       String   @default("#6366F1")
+  defaultPriority TaskPriority @default(medium)
+  slaHours    Int?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  client      Client   @relation(fields: [clientId], references: [id])
+  tasks       Task[]
+  
+  @@index([clientId])
+}
+
+model Task {
+  id          String       @id @default(cuid())
+  clientId    String
+  convertId   String?
+  userId      String
+  taskTypeId  String?
+  title       String
+  description String?
+  status      TaskStatus   @default(pending)
+  priority    TaskPriority @default(medium)
+  dueDate     DateTime?
+  completedAt DateTime?
+  notes       String?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  
+  convert     Convert?     @relation(fields: [convertId], references: [id])
+  user        User         @relation(fields: [userId], references: [id])
+  taskType    TaskType?    @relation(fields: [taskTypeId], references: [id])
+  reminders   TaskReminder[]
+  handovers   TaskHandover[]
+  
+  @@index([clientId])
+  @@index([userId])
+  @@index([convertId])
+  @@index([status])
+  @@index([dueDate])
+}
+
+model TaskReminder {
+  id           String   @id @default(cuid())
+  taskId       String
+  reminderAt   DateTime
+  type         String   @default("notification") // notification, email, sms
+  sentAt       DateTime?
+  createdAt    DateTime @default(now())
+  
+  task         Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  
+  @@index([taskId])
+  @@index([reminderAt])
+  @@index([sentAt])
+}
+
+model TaskHandover {
+  id           String   @id @default(cuid())
+  taskId       String
+  fromUserId   String
+  toUserId     String
+  reason       String?
+  notes        String?
+  status       String   @default("pending") // pending, accepted, declined
+  createdAt    DateTime @default(now())
+  completedAt  DateTime?
+  
+  task         Task     @relation(fields: [taskId], references: [id])
+  fromUser     User     @relation("HandoverFrom", fields: [fromUserId], references: [id])
+  toUser       User     @relation("HandoverTo", fields: [toUserId], references: [id])
+  
+  @@index([taskId])
+  @@index([fromUserId])
+  @@index([toUserId])
+  @@index([status])
+}
+
+// ============================================
+// INTERACTIONS (COMMUNICATION LOG)
+// ============================================
+
+enum InteractionChannel {
+  sms
+  whatsapp
+  email
+  call
+  visit
+  in_person
+}
+
+enum InteractionDirection {
+  inbound
+  outbound
+}
+
+model Interaction {
+  id              String             @id @default(cuid())
+  clientId        String
+  convertId       String?
+  userId          String
+  channel         InteractionChannel
+  direction       InteractionDirection @default(outbound)
+  content         String?
+  sentiment       Float?             // -1 to +1
+  metadata        String?            // JSON
+  duration        Int?               // for calls, in seconds
+  templateId      String?
+  createdAt       DateTime           @default(now())
+  
+  convert         Convert?           @relation(fields: [convertId], references: [id])
+  user            User               @relation(fields: [userId], references: [id])
+  
+  @@index([clientId])
+  @@index([convertId])
+  @@index([userId])
+  @@index([channel])
+  @@index([createdAt])
+}
+
+// ============================================
+// COMMUNICATION TEMPLATES
+// ============================================
+
+model MessageTemplate {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String
+  type        String   // sms, email, whatsapp
+  subject     String?  // for emails
+  content     String
+  variables   String?  // JSON array of variable names
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  client      Client   @relation(fields: [clientId], references: [id])
+  
+  @@index([clientId])
+  @@index([type])
+}
+
+// ============================================
+// AUTOMATION SEQUENCES
+// ============================================
+
+model Sequence {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String
+  description String?
+  triggerType String   // new_convert, stage_change, score_drop, tag_added, date_based, manual, bulk_entry
+  triggerConfig String? // JSON with trigger conditions
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  client      Client   @relation(fields: [clientId], references: [id])
+  steps       SequenceStep[]
+  enrollments SequenceEnrollment[]
+  variants    SequenceVariant[]
+  recommendations SequenceRecommendation[]
+  analytics   SequenceAnalytics[]
+  batches     ConvertBatch[]  // Bulk entry batches using this sequence
+  
+  @@index([clientId])
+  @@index([triggerType])
+  @@index([isActive])
+}
+
+model SequenceStep {
+  id           String   @id @default(cuid())
+  sequenceId   String
+  order        Int
+  type         String   // send_sms, send_email, create_task, change_stage, add_tag, wait
+  config       String   // JSON with step configuration
+  delayHours   Int      @default(0) // hours to wait after previous step
+  createdAt    DateTime @default(now())
+  
+  sequence     Sequence @relation(fields: [sequenceId], references: [id], onDelete: Cascade)
+  executions   SequenceExecution[]
+  
+  @@index([sequenceId])
+  @@index([order])
+}
+
+model SequenceEnrollment {
+  id           String   @id @default(cuid())
+  sequenceId   String
+  convertId    String
+  status       String   @default("active") // active, completed, paused, cancelled
+  currentStep  Int      @default(0)
+  enrolledAt   DateTime @default(now())
+  completedAt  DateTime?
+  
+  sequence     Sequence @relation(fields: [sequenceId], references: [id])
+  convert      Convert  @relation(fields: [convertId], references: [id])
+  executions   SequenceExecution[]
+  
+  @@index([sequenceId])
+  @@index([convertId])
+  @@index([status])
+}
+
+model SequenceExecution {
+  id            String   @id @default(cuid())
+  enrollmentId  String
+  stepId        String
+  variantId     String?
+  status        String   @default("pending") // pending, running, completed, failed
+  result        String?  // JSON with execution result
+  executedAt    DateTime?
+  error         String?
+  createdAt     DateTime @default(now())
+  
+  enrollment    SequenceEnrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+  step          SequenceStep @relation(fields: [stepId], references: [id])
+  variant       SequenceVariant? @relation(fields: [variantId], references: [id])
+  
+  @@index([enrollmentId])
+  @@index([stepId])
+  @@index([status])
+}
+
+// ============================================
+// SPIRITUAL GROWTH
+// ============================================
+
+model Service {
+  id              String   @id @default(cuid())
+  clientId        String
+  name            String
+  type            String   @default("sunday") // sunday, midweek, special
+  date            DateTime
+  expectedCount   Int?
+  actualCount     Int?
+  qrCode          String?  // QR code for check-in
+  notes           String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  client          Client   @relation(fields: [clientId], references: [id])
+  attendances     Attendance[]
+  
+  @@index([clientId])
+  @@index([date])
+  @@index([type])
+}
+
+model Attendance {
+  id            String   @id @default(cuid())
+  convertId     String
+  serviceId     String
+  checkInMethod String   @default("manual") // manual, qr, nfc
+  checkedInAt   DateTime @default(now())
+  
+  convert       Convert  @relation(fields: [convertId], references: [id])
+  service       Service  @relation(fields: [serviceId], references: [id])
+  
+  @@index([convertId])
+  @@index([serviceId])
+  @@index([checkedInAt])
+}
+
+model FoundationClass {
+  id            String   @id @default(cuid())
+  clientId      String
+  name          String
+  description   String?
+  totalSessions Int      @default(12)
+  startDate     DateTime?
+  endDate       DateTime?
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  client        Client   @relation(fields: [clientId], references: [id])
+  enrollments   ClassEnrollment[]
+  sessions      ClassSession[]
+  
+  @@index([clientId])
+  @@index([isActive])
+}
+
+model ClassSession {
+  id            String   @id @default(cuid())
+  classId       String
+  sessionNumber Int
+  topic         String?
+  date          DateTime?
+  teacherId     String?
+  notes         String?
+  createdAt     DateTime @default(now())
+
+  foundationClass FoundationClass @relation(fields: [classId], references: [id])
+  attendances     ClassSessionAttendance[]
+
+  @@index([classId])
+}
+
+model ClassEnrollment {
+  id               String   @id @default(cuid())
+  convertId        String
+  classId          String
+  status           String   @default("enrolled") // enrolled, in_progress, completed, dropped
+  sessionsAttended Int      @default(0)
+  progress         Int      @default(0) // percentage
+  enrolledAt       DateTime @default(now())
+  completedAt      DateTime?
+  
+  convert          Convert        @relation(fields: [convertId], references: [id])
+  foundationClass  FoundationClass @relation(fields: [classId], references: [id])
+  sessionAttendances ClassSessionAttendance[]
+
+  @@index([convertId])
+  @@index([classId])
+  @@index([status])
+}
+
+model Fellowship {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String
+  location    String?
+  leaderId    String?
+  meetingDay  String?  // e.g., "Wednesday"
+  meetingTime String?
+  capacity    Int?
+  latitude    Float?
+  longitude   Float?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  client      Client   @relation(fields: [clientId], references: [id])
+  members     FellowshipMember[]
+  
+  @@index([clientId])
+}
+
+model FellowshipMember {
+  id            String   @id @default(cuid())
+  convertId     String
+  fellowshipId  String
+  role          String   @default("member") // member, leader, assistant
+  joinedAt      DateTime @default(now())
+  
+  convert       Convert    @relation(fields: [convertId], references: [id])
+  fellowship    Fellowship @relation(fields: [fellowshipId], references: [id])
+  
+  @@index([convertId])
+  @@index([fellowshipId])
+}
+
+model Milestone {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String
+  category    String?  // salvation, baptism, membership, leadership
+  sequence    Int      @default(0)
+  description String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  client      Client   @relation(fields: [clientId], references: [id])
+  convertMilestones ConvertMilestone[]
+  
+  @@index([clientId])
+  @@index([category])
+}
+
+model ConvertMilestone {
+  id          String   @id @default(cuid())
+  convertId   String
+  milestoneId String
+  achievedAt  DateTime @default(now())
+  verifiedBy  String?
+  notes       String?
+  status      String   @default("pending") // pending, verified, rejected
+  
+  convert     Convert   @relation(fields: [convertId], references: [id])
+  milestone   Milestone @relation(fields: [milestoneId], references: [id])
+  
+  @@index([convertId])
+  @@index([milestoneId])
+  @@index([status])
+}
+
+// ============================================
+// MOBILE & PUSH NOTIFICATIONS
+// ============================================
+
+model PushToken {
+  id          String   @id @default(cuid())
+  clientId    String
+  userId      String?
+  token       String   @unique
+  platform    String   // ios, android, web
+  deviceId    String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  client      Client   @relation(fields: [clientId], references: [id])
+  user        User?    @relation(fields: [userId], references: [id])
+  
+  @@index([clientId])
+  @@index([userId])
+  @@index([token])
+}
+
+// ============================================
+// SYNC TRACKING
+// ============================================
+
+model SyncMetadata {
+  id          String   @id @default(cuid())
+  clientId    String
+  entityType  String   // Convert, Task, Interaction, etc.
+  entityId    String
+  version     Int      @default(1)
+  checksum    String?
+  deletedAt   DateTime?
+  updatedAt   DateTime @updatedAt
+  
+  @@unique([entityType, entityId])
+  @@index([clientId])
+  @@index([entityType])
+  @@index([updatedAt])
+}
+
+// ============================================
+// PHASE 8: WORKFLOW & AUTOMATION
+// ============================================
+
+model SequenceVariant {
+  id           String   @id @default(cuid())
+  sequenceId   String
+  name         String
+  trafficSplit Int      @default(50) // percentage
+  steps        String   // JSON with step configuration
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  
+  sequence     Sequence @relation(fields: [sequenceId], references: [id], onDelete: Cascade)
+  executions   SequenceExecution[]
+  
+  @@index([sequenceId])
+}
+
+model SequenceRecommendation {
+  id               String   @id @default(cuid())
+  convertId        String
+  sequenceId       String
+  matchScore       Float    // 0-1 match score
+  expectedOutcome  Float    // predicted retention improvement
+  reason           String   // why this sequence is recommended
+  status           String   @default("pending") // pending, enrolled, dismissed
+  createdAt        DateTime @default(now())
+  
+  convert          Convert  @relation(fields: [convertId], references: [id], onDelete: Cascade)
+  sequence         Sequence @relation(fields: [sequenceId], references: [id])
+  
+  @@index([convertId])
+  @@index([sequenceId])
+  @@index([status])
+}
+
+model SequenceAnalytics {
+  id                  String   @id @default(cuid())
+  sequenceId          String
+  date                DateTime
+  enrollments         Int      @default(0)
+  completions         Int      @default(0)
+  abandonments        Int      @default(0)
+  avgTimeToCompletion Int      @default(0) // in hours
+  conversionRate      Float    @default(0)
+  stepMetrics         String   // JSON with per-step metrics
+  createdAt           DateTime @default(now())
+  
+  sequence            Sequence @relation(fields: [sequenceId], references: [id], onDelete: Cascade)
+  
+  @@unique([sequenceId, date])
+  @@index([sequenceId])
+  @@index([date])
+}
+
+model AlertCluster {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String
+  pattern     String   // JSON with pattern definition
+  alertIds    String   // JSON array of alert IDs
+  priority    Int      @default(0)
+  rootCause   String?
+  status      String   @default("active") // active, resolved, investigating
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([clientId])
+  @@index([status])
+}
+
+model Intervention {
+  id              String   @id @default(cuid())
+  clientId        String
+  alertId         String?
+  convertId       String?
+  type            String   // call, visit, message, prayer, counseling
+  description     String
+  successRate     Float    @default(0) // predicted success rate
+  outcome         String?  // successful, unsuccessful, pending
+  executedAt      DateTime?
+  executedBy      String?
+  notes           String?
+  createdAt       DateTime @default(now())
+  
+  convert         Convert? @relation(fields: [convertId], references: [id])
+  
+  @@index([clientId])
+  @@index([alertId])
+  @@index([convertId])
+}
+
+model WorkflowTemplate {
+  id          String   @id @default(cuid())
+  clientId    String?
+  name        String
+  category    String   // onboarding, follow_up, retention, spiritual_growth
+  description String?
+  config      String   // JSON with workflow configuration
+  version     Int      @default(1)
+  isPublic    Boolean  @default(false)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([clientId])
+  @@index([category])
+}
+
+model WorkflowExecution {
+  id            String   @id @default(cuid())
+  clientId      String
+  templateId    String?
+  entityType    String   // Convert, Task, etc.
+  entityId      String
+  status        String   @default("pending") // pending, running, completed, failed
+  currentStep   Int      @default(0)
+  totalSteps    Int      @default(0)
+  context       String?  // JSON with execution context
+  error         String?
+  startedAt     DateTime?
+  completedAt   DateTime?
+  createdAt     DateTime @default(now())
+  
+  @@index([clientId])
+  @@index([entityType])
+  @@index([entityId])
+  @@index([status])
+}
+
+model BulkAction {
+  id            String   @id @default(cuid())
+  clientId      String
+  userId        String
+  action        String   // stage_change, tag, assign, message
+  targetCount   Int
+  completedCount Int    @default(0)
+  failedCount   Int     @default(0)
+  filters       String   // JSON with target filters
+  config        String   // JSON with action configuration
+  status        String   @default("pending") // pending, running, completed, failed, rolled_back
+  rollbackData  String?  // JSON for rollback capability
+  createdAt     DateTime @default(now())
+  completedAt   DateTime?
+  
+  @@index([clientId])
+  @@index([userId])
+  @@index([status])
+}
+
+// ============================================
+// PHASE 9: MOBILE & REAL-TIME FEATURES
+// ============================================
+
+model OfflineQueue {
+  id          String   @id @default(cuid())
+  clientId    String
+  userId      String
+  action      String   // create, update, delete
+  entityType  String
+  entityId    String?
+  data        String   // JSON with action data
+  status      String   @default("pending") // pending, processing, completed, failed
+  retryCount  Int      @default(0)
+  error       String?
+  createdAt   DateTime @default(now())
+  processedAt DateTime?
+  
+  @@index([clientId])
+  @@index([userId])
+  @@index([status])
+}
+
+model UserPresence {
+  id          String   @id @default(cuid())
+  userId      String
+  clientId    String
+  page        String   // current page/route
+  entityId    String?  // entity being viewed (convert id, etc.)
+  isOnline    Boolean  @default(true)
+  lastSeenAt  DateTime @default(now())
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([userId])
+  @@index([clientId])
+  @@index([page])
+}
+
+model NotificationPreference {
+  id              String   @id @default(cuid())
+  userId          String
+  clientId        String
+  notificationType String // alert, task, message, reminder, achievement
+  pushEnabled     Boolean  @default(true)
+  emailEnabled    Boolean  @default(true)
+  smsEnabled      Boolean  @default(false)
+  inAppEnabled    Boolean  @default(true)
+  quietHoursStart String?  // "22:00"
+  quietHoursEnd   String?  // "07:00"
+  quietHoursDays  String?  // JSON array ["saturday", "sunday"]
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@unique([userId, notificationType])
+  @@index([userId])
+  @@index([clientId])
+}
+
+model VoiceNote {
+  id              String   @id @default(cuid())
+  clientId        String
+  convertId       String?
+  userId          String
+  audioUrl        String
+  duration        Int      // in seconds
+  transcription   String?
+  keywords        String?  // JSON array of extracted keywords
+  sentiment       Float?   // -1 to 1
+  urgency         String?  // low, medium, high
+  actionItems     String?  // JSON array of detected action items
+  createdAt       DateTime @default(now())
+  
+  convert         Convert? @relation(fields: [convertId], references: [id])
+  
+  @@index([clientId])
+  @@index([convertId])
+  @@index([userId])
+}
+
+model ActivityStream {
+  id          String   @id @default(cuid())
+  clientId    String
+  userId      String?
+  convertId   String?
+  entityType  String
+  entityId    String
+  action      String   // create, update, delete, view, comment
+  description String
+  metadata    String?  // JSON with additional context
+  isPublic    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  
+  convert     Convert? @relation(fields: [convertId], references: [id])
+  
+  @@index([clientId])
+  @@index([userId])
+  @@index([entityType])
+  @@index([createdAt])
+}
+
+// ============================================
+// PHASE 10: INTEGRATION ECOSYSTEM
+// ============================================
+
+model Integration {
+  id              String   @id @default(cuid())
+  clientId        String
+  type            String   // telegram, facebook, mailchimp, planning_center, churchtools, breeze, google, slack, zoom, payment
+  name            String
+  config          String   // JSON with integration config (encrypted)
+  credentials     String?  // JSON with credentials (encrypted)
+  status          String   @default("pending") // pending, connected, disconnected, error
+  lastSyncAt      DateTime?
+  syncFrequency   String?  // hourly, daily, weekly
+  errorCount      Int      @default(0)
+  lastError       String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([clientId])
+  @@index([type])
+  @@index([status])
+}
+
+model IntegrationSync {
+  id            String   @id @default(cuid())
+  integrationId String
+  status        String   // pending, running, completed, failed
+  recordsTotal  Int      @default(0)
+  recordsSynced Int      @default(0)
+  recordsFailed Int      @default(0)
+  errors        String?  // JSON array of errors
+  startedAt     DateTime?
+  completedAt   DateTime?
+  createdAt     DateTime @default(now())
+  
+  @@index([integrationId])
+  @@index([status])
+}
+
+model FieldMapping {
+  id              String   @id @default(cuid())
+  integrationId   String
+  externalField   String
+  internalField   String
+  transformation  String?  // JSON with transformation rules
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@unique([integrationId, externalField])
+  @@index([integrationId])
+}
+
+model Webhook {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String
+  url         String
+  secret      String?
+  events      String   // JSON array of event types
+  isActive    Boolean  @default(true)
+  headers     String?  // JSON with custom headers
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([clientId])
+}
+
+model WebhookDelivery {
+  id            String   @id @default(cuid())
+  webhookId     String
+  eventType     String
+  payload       String   // JSON payload
+  responseCode  Int?
+  responseBody  String?
+  attemptCount  Int      @default(1)
+  status        String   // pending, delivered, failed
+  deliveredAt   DateTime?
+  nextRetryAt   DateTime?
+  createdAt     DateTime @default(now())
+  
+  @@index([webhookId])
+  @@index([status])
+  @@index([nextRetryAt])
+}
+
+model ApiKey {
+  id          String   @id @default(cuid())
+  clientId    String
+  userId      String?
+  name        String
+  key         String   @unique
+  scopes      String   // JSON array of permissions
+  rateLimit   Int      @default(1000) // requests per hour
+  lastUsedAt  DateTime?
+  expiresAt   DateTime?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([clientId])
+  @@index([userId])
+  @@index([key])
+}
+
+model Donation {
+  id            String   @id @default(cuid())
+  clientId      String
+  convertId     String?
+  amount        Float
+  currency      String   @default("NGN")
+  paymentMethod String?  // card, transfer, ussd
+  paymentProvider String? // paystack, flutterwave
+  reference     String?  @unique
+  status        String   @default("pending") // pending, successful, failed
+  metadata      String?  // JSON with additional data
+  createdAt     DateTime @default(now())
+  
+  convert       Convert? @relation(fields: [convertId], references: [id])
+  
+  @@index([clientId])
+  @@index([convertId])
+  @@index([status])
+}
+
+model CalendarEvent {
+  id            String   @id @default(cuid())
+  clientId      String
+  provider      String   // google, microsoft
+  externalId    String?
+  title         String
+  description   String?
+  startTime     DateTime
+  endTime       DateTime
+  location      String?
+  attendees     String?  // JSON array
+  meetingUrl    String?
+  taskId        String?
+  convertId     String?
+  status        String   @default("confirmed")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  convert       Convert? @relation(fields: [convertId], references: [id])
+  
+  @@index([clientId])
+  @@index([provider])
+  @@index([taskId])
+  @@index([convertId])
+}
+
+// ============================================
+// BULK CONVERT ENTRY & EVENTS
+// ============================================
+
+model ConvertBatch {
+  id              String   @id @default(cuid())
+  clientId        String
+  name            String   // e.g., "Sunday Service - 02-22-2026"
+  eventType       String   // sunday_service, crusade, outreach, special_event, mobile_submission
+  eventDate       DateTime
+  location        String?
+  description     String?
+  sequenceId      String?  // Auto-assigned sequence
+  totalConverts   Int      @default(0)
+  status          String   @default("pending") // pending, processing, completed
+  submittedBy     String?  // User ID (for member submissions)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  sequence        Sequence? @relation(fields: [sequenceId], references: [id])
+  converts        Convert[]
+  memberSubmissions MemberSubmission[]
+  
+  @@index([clientId])
+  @@index([eventType])
+  @@index([eventDate])
+  @@index([status])
+}
+
+model MemberSubmission {
+  id              String   @id @default(cuid())
+  clientId        String
+  batchId         String?  // Links to ConvertBatch if processed
+  
+  // Submitter info
+  submitterName   String
+  submitterPhone  String?
+  submitterEmail  String?
+  
+  // Convert info submitted
+  convertFirstName  String
+  convertLastName   String
+  convertPhone      String?
+  convertWhatsapp   String?
+  convertEmail      String?
+  convertAddress    String?
+  convertNotes      String?
+  
+  status          String   @default("pending") // pending, processed, duplicate, invalid
+  processedAt     DateTime?
+  convertId       String?  // Created convert ID
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  batch           ConvertBatch? @relation(fields: [batchId], references: [id])
+  
+  @@index([clientId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+// ============================================
+// PLAYBOOKS (Manual Worker Guides)
+// ============================================
+
+model Playbook {
+  id            String   @id @default(cuid())
+  clientId      String
+  name          String
+  description   String?
+  category      String   // welcome, follow_up, counseling, prayer, visitation
+  
+  // Target conditions (when to suggest this playbook)
+  targetStages  String?  // JSON array of ConvertStage
+  targetTags    String?  // JSON array of tag IDs
+  targetScore   String?  // JSON with health score conditions
+  
+  isActive      Boolean  @default(true)
+  isDefault     Boolean  @default(false) // Default playbook for category
+  version       Int      @default(1)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  
+  steps         PlaybookStep[]
+  executions    PlaybookExecution[]
+  
+  @@index([clientId])
+  @@index([category])
+  @@index([isActive])
+}
+
+model PlaybookStep {
+  id            String   @id @default(cuid())
+  playbookId    String
+  order         Int
+  title         String
+  description   String
+  instructions  String   // Detailed instructions for the worker
+  actionType    String?  // send_sms, send_whatsapp, make_call, schedule_visit, create_task, add_note
+  actionConfig  String?  // JSON with action configuration
+  estimatedTime Int?     // Estimated time in minutes
+  isRequired    Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  
+  playbook      Playbook @relation(fields: [playbookId], references: [id], onDelete: Cascade)
+  stepExecutions PlaybookStepExecution[]
+  
+  @@index([playbookId])
+  @@index([order])
+}
+
+model PlaybookExecution {
+  id            String   @id @default(cuid())
+  clientId      String
+  playbookId    String
+  convertId     String
+  userId        String   // Worker executing the playbook
+  status        String   @default("in_progress") // in_progress, completed, cancelled
+  currentStep   Int      @default(0)
+  startedAt     DateTime  @default(now())
+  completedAt   DateTime?
+  notes         String?
+  
+  playbook      Playbook @relation(fields: [playbookId], references: [id])
+  convert       Convert  @relation(fields: [convertId], references: [id])
+  stepExecutions PlaybookStepExecution[]
+  
+  @@index([clientId])
+  @@index([playbookId])
+  @@index([convertId])
+  @@index([userId])
+  @@index([status])
+}
+
+model PlaybookStepExecution {
+  id              String   @id @default(cuid())
+  executionId     String
+  stepId          String
+  status          String   @default("pending") // pending, completed, skipped
+  completedAt     DateTime?
+  notes           String?
+  createdAt       DateTime @default(now())
+  
+  execution       PlaybookExecution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  step            PlaybookStep @relation(fields: [stepId], references: [id])
+  
+  @@index([executionId])
+  @@index([stepId])
+  @@index([status])
+}
+
+// ============================================
+// GAMIFICATION
+// ============================================
+
+model Point {
+  id          String   @id @default(cuid())
+  userId      String
+  clientId    String
+  action      String
+  points      Int
+  referenceId String?  // Optional reference to the entity that triggered the points
+  createdAt   DateTime @default(now())
+
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([clientId])
+  @@index([action])
+  @@index([createdAt])
+}
+
+model UserBadge {
+  id        String   @id @default(cuid())
+  userId    String
+  clientId  String
+  badgeId   String
+  badgeName String
+  badgeIcon String
+  awardedAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, badgeId])
+  @@index([userId])
+  @@index([clientId])
+  @@index([awardedAt])
+}
+
+model Streak {
+  id           String   @id @default(cuid())
+  userId       String
+  type         String   // e.g., 'task_completion', 'attendance'
+  currentCount Int      @default(0)
+  bestCount    Int      @default(0)
+  lastActivity DateTime
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, type])
+  @@index([userId])
+}
+
+// ============================================
+// PHASE 2: LIFE EVENTS
+// ============================================
+
+/// A significant life event for a convert (bereavement, illness, new job, etc.)
+/// that can temporarily modify their health score via `scoreModifier`.
+model LifeEvent {
+  id            String    @id @default(cuid())
+  clientId      String
+  convertId     String
+  type          String    // bereavement, illness, relocation, employment, marriage, birth, other
+  title         String
+  description   String?
+  occurredAt    DateTime
+  expiresAt     DateTime? // If set, modifier only applies until this date
+  scoreModifier Int       @default(0) // e.g. +10 or -15 — added to final health score
+  createdBy     String?   // userId of recorder
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  convert       Convert   @relation(fields: [convertId], references: [id], onDelete: Cascade)
+
+  @@index([convertId])
+  @@index([clientId])
+  @@index([type])
+  @@index([expiresAt])
+}
+
+// ============================================
+// PHASE 2: DEPARTMENTS
+// ============================================
+
+/// A ministry department (e.g. Choir, Ushering, Media, Children)
+model Department {
+  id          String   @id @default(cuid())
+  clientId    String
+  name        String
+  description String?
+  leaderId    String?  // userId of department head
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  client      Client   @relation(fields: [clientId], references: [id])
+  members     DepartmentMember[]
+
+  @@unique([clientId, name])
+  @@index([clientId])
+}
+
+/// Many-to-many link between a Convert and a Department
+model DepartmentMember {
+  id           String    @id @default(cuid())
+  convertId    String
+  departmentId String
+  role         String    @default("member") // member, leader, assistant
+  joinedAt     DateTime  @default(now())
+  leftAt       DateTime?
+
+  convert      Convert    @relation(fields: [convertId], references: [id], onDelete: Cascade)
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+
+  @@unique([convertId, departmentId])
+  @@index([convertId])
+  @@index([departmentId])
+}
+
+// ============================================
+// PHASE 2: CLASS SESSION ATTENDANCE
+// ============================================
+
+/// Per-session attendance record, replacing the integer `sessionsAttended`
+/// counter on ClassEnrollment with a proper audit trail.
+model ClassSessionAttendance {
+  id           String    @id @default(cuid())
+  enrollmentId String
+  sessionId    String
+  convertId    String
+  attendedAt   DateTime  @default(now())
+  markedBy     String?   // userId who recorded attendance
+  notes        String?
+
+  enrollment   ClassEnrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+  session      ClassSession    @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([enrollmentId, sessionId])
+  @@index([enrollmentId])
+  @@index([sessionId])
+  @@index([convertId])
+  @@index([attendedAt])
+}
+
+// ============================================
+// PHASE 4: MASS EVENT MANAGEMENT
+// ============================================
+
+/// Crusades, concerts, outreach events, special services
+model MassEvent {
+  id           String    @id @default(cuid())
+  clientId     String
+  title        String
+  description  String?
+  eventType    String    @default("outreach") // outreach, crusade, concert, special_service, conference
+  venue        String?
+  address      String?
+  latitude     Float?
+  longitude    Float?
+  startAt      DateTime
+  endAt        DateTime?
+  capacity     Int?
+  isPublic     Boolean   @default(true)
+  status       String    @default("upcoming") // upcoming, ongoing, completed, cancelled
+  coverImage   String?
+  organiserIds String?   // JSON array of userIds
+  tags         String?   // JSON array of tag strings
+  notes        String?
+  createdBy    String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  client       Client    @relation(fields: [clientId], references: [id])
+  rsvps        EventRsvp[]
+
+  @@index([clientId])
+  @@index([clientId, startAt])
+  @@index([status])
+}
+
+/// RSVP / attendance record for a MassEvent
+model EventRsvp {
+  id          String    @id @default(cuid())
+  eventId     String
+  convertId   String?   // null if external guest
+  guestName   String?   // for walk-ins / external guests
+  guestPhone  String?
+  guestEmail  String?
+  status      String    @default("registered") // registered, attended, no_show, cancelled
+  checkedInAt DateTime?
+  notes       String?
+  source      String    @default("manual")    // manual, qr, self_register, bulk_import
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  event       MassEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  convert     Convert?  @relation(fields: [convertId], references: [id], onDelete: SetNull)
+
+  @@unique([eventId, convertId])
+  @@index([eventId])
+  @@index([convertId])
+  @@index([status])
+}
+
+// ============================================
+// PHASE 4: PRAYER WALL
+// ============================================
+
+model PrayerRequest {
+  id          String    @id @default(cuid())
+  clientId    String
+  convertId   String?   // null = anonymous / staff-submitted
+  submittedBy String?   // userId if staff
+  title       String
+  body        String
+  isAnonymous Boolean   @default(false)
+  isApproved  Boolean   @default(false)
+  isAnswered  Boolean   @default(false)
+  answeredAt  DateTime?
+  answeredNote String?
+  category    String    @default("general") // general, healing, provision, guidance, relationships, salvation
+  prayerCount Int       @default(0)
+  visibility  String    @default("members") // public, members, leaders
+  expiresAt   DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  client      Client    @relation(fields: [clientId], references: [id])
+  convert     Convert?  @relation(fields: [convertId], references: [id], onDelete: SetNull)
+  prayers     PrayerPledge[]
+
+  @@index([clientId])
+  @@index([clientId, isApproved])
+  @@index([convertId])
+}
+
+model PrayerPledge {
+  id              String   @id @default(cuid())
+  prayerRequestId String
+  userId          String?  // null = anonymous pledge
+  convertId       String?
+  prayedAt        DateTime @default(now())
+
+  request  PrayerRequest @relation(fields: [prayerRequestId], references: [id], onDelete: Cascade)
+
+  @@index([prayerRequestId])
+  @@index([userId])
+}
+
+// ============================================
+// PHASE 4: TESTIMONY CAPTURE
+// ============================================
+
+model Testimony {
+  id           String    @id @default(cuid())
+  clientId     String
+  convertId    String?
+  submittedBy  String?   // userId
+  title        String
+  body         String
+  category     String    @default("salvation") // salvation, healing, provision, deliverance, relationship, other
+  mediaUrl     String?   // video / audio testimony
+  mediaType    String?   // video, audio, image
+  isApproved   Boolean   @default(false)
+  isFeatured   Boolean   @default(false)
+  isAnonymous  Boolean   @default(false)
+  approvedBy   String?
+  approvedAt   DateTime?
+  moderationNote String?
+  views        Int       @default(0)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  client       Client    @relation(fields: [clientId], references: [id])
+  convert      Convert?  @relation(fields: [convertId], references: [id], onDelete: SetNull)
+
+  @@index([clientId])
+  @@index([clientId, isApproved])
+  @@index([convertId])
+  @@index([category])
+}

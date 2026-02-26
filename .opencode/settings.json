@@ -1,0 +1,38 @@
+{
+  "$schema": "https://opencode.ai/schemas/settings.json",
+  "project": {
+    "name": "Dependify Evangelism CRM",
+    "description": "AI-Enhanced Convert Retention Management System for Churches",
+    "version": "1.0.0"
+  },
+  "skills": {
+    "enabled": true,
+    "directories": [
+      ".opencode/skills",
+      "~/.config/opencode/skills"
+    ],
+    "autoLoad": []
+  },
+  "commands": {
+    "lint": "npm run lint",
+    "typecheck": "npx tsc --noEmit",
+    "test": "npm run test",
+    "dev": "npm run dev",
+    "build": "npm run build"
+  },
+  "ai": {
+    "defaultModel": "z-ai/glm-5:free",
+    "temperature": 0.7,
+    "maxTokens": 4096
+  },
+  "editor": {
+    "formatOnSave": true,
+    "tabSize": 2,
+    "insertSpaces": true
+  },
+  "git": {
+    "autoCommit": false,
+    "commitPrefix": "",
+    "branchPrefix": ""
+  }
+}

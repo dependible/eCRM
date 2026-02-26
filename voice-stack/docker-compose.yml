@@ -1,0 +1,130 @@
+version: '3.8'
+
+services:
+  # Asterisk PBX Server
+  asterisk:
+    image: andrius/asterisk:latest
+    container_name: dependify-asterisk
+    restart: unless-stopped
+    ports:
+      - "5060:5060/udp"   # SIP UDP
+      - "5060:5060/tcp"   # SIP TCP
+      - "5061:5061/tcp"   # SIP TLS
+      - "10000-10100:10000-10100/udp"  # RTP
+    volumes:
+      - ./asterisk:/etc/asterisk:ro
+      - asterisk-recordings:/var/spool/asterisk/monitor
+      - asterisk-logs:/var/log/asterisk
+    environment:
+      - AT_USERNAME=${AFRICAS_TALKING_USERNAME}
+      - AT_PASSWORD=${AFRICAS_TALKING_PASSWORD}
+      - AI_AGENT_SECRET=${AI_AGENT_SECRET}
+    networks:
+      - voice-network
+    healthcheck:
+      test: ["CMD", "asterisk", "-rx", "core show version"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Deepgram STT Service
+  deepgram-stt:
+    build:
+      context: ./deepgram-stt
+      dockerfile: Dockerfile
+    container_name: dependify-stt
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    environment:
+      - DEEPGRAM_API_KEY=${DEEPGRAM_API_KEY}
+      - LOG_LEVEL=INFO
+    networks:
+      - voice-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Chatterbox TTS Server
+  tts-server:
+    build:
+      context: ./tts-server
+      dockerfile: Dockerfile
+    container_name: dependify-tts
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    environment:
+      - MODEL_PATH=/models
+      - CACHE_PATH=/cache
+      - LOG_LEVEL=INFO
+    volumes:
+      - tts-models:/models
+      - tts-cache:/cache
+    networks:
+      - voice-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # Voice Call Orchestrator
+  orchestrator:
+    build:
+      context: ./orchestrator
+      dockerfile: Dockerfile
+    container_name: dependify-orchestrator
+    restart: unless-stopped
+    ports:
+      - "8003:8003"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - STT_SERVICE_URL=ws://deepgram-stt:8001
+      - TTS_SERVICE_URL=http://tts-server:8002
+      - CRM_API_URL=http://api:3000/api
+      - LOG_LEVEL=INFO
+    depends_on:
+      - deepgram-stt
+      - tts-server
+    networks:
+      - voice-network
+      - default
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8003/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Redis for call state and caching
+  redis:
+    image: redis:7-alpine
+    container_name: dependify-voice-redis
+    restart: unless-stopped
+    ports:
+      - "6380:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - voice-network
+    command: redis-server --appendonly yes
+
+networks:
+  voice-network:
+    driver: bridge
+
+volumes:
+  asterisk-recordings:
+  asterisk-logs:
+  tts-models:
+  tts-cache:
+  redis-data:

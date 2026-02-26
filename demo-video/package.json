@@ -1,0 +1,30 @@
+{
+  "name": "dependify-demo-video",
+  "version": "2.0.0",
+  "description": "Professional demo video for Dependify Evangelism CRM with voice narration",
+  "scripts": {
+    "dev": "remotion studio src/index.ts",
+    "render": "remotion render DependifyDemo out/dependify-demo.mp4",
+    "render:preview": "remotion render DependifyDemo out/preview.mp4 --frames=0-300",
+    "render:gif": "remotion render DependifyDemo out/preview.gif --frames=0-150 --image-format=png",
+    "generate:voiceover": "bun run src/scripts/generate-voiceover.ts",
+    "generate:images": "bun run src/scripts/generate-images.ts",
+    "generate:screenshots": "bun run src/scripts/generate-screenshots.ts",
+    "generate:all": "bun run generate:voiceover && bun run generate:images && bun run generate:screenshots"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.428",
+    "@remotion/google-fonts": "4.0.428",
+    "@remotion/media": "4.0.428",
+    "@remotion/captions": "4.0.428",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "4.0.428"
+  },
+  "devDependencies": {
+    "@types/react": "^18",
+    "@types/react-dom": "^18",
+    "typescript": "^5"
+  },
+  "packageManager": "bun"
+}
